@@ -39,6 +39,9 @@ const suggestionLimit = 10;
 const seasonLimit = 200;
 const searchSeasonQueries = 32;
 const seriesSeasonLimit = 60;
+const coverSeasonTimeoutMs = 1500;
+const coverSeasonCacheMs = 6 * 60 * minuteMs;
+const coverSeasonRetryMs = 2 * minuteMs;
 const tagPageSize = 12;
 const cellPageSize = 6;
 const audioSearchSize = 10;
@@ -1883,12 +1886,15 @@ function dramaFromRow(value, category) {
   if (genre === "" && tags.length > 0) {
     genre = tags[0];
   }
-  return {
+  const drama = {
     id: host.dramaId(sourceId), source: host.source, sourceId, title, name: title, desc: intro, intro,
     cover, coverUrl: cover, categoryName: firstNonEmpty(genre, category), channelName: "红果", remark,
     totalEpisode: count, episodeCount: count, tags, releaseStatus, score: mapString(row, "score"),
     views: mapString(row, "series_play_cnt", "play_cnt"), heat: heat(row), onlineDate: onlineDate(row, Date.now()),
   };
+  const album = isRecord(row.album_info) ? row.album_info : value.album_info;
+  if (isRecord(album)) rememberCoverSeasons(sourceId, album);
+  return coverSeasonBadge(drama);
 }
 
 function valueEmpty(value) {
@@ -3186,6 +3192,99 @@ function seasonPackBody(ids, fields) {
   return '{"book_pack_channel":"inner_feed_detail","req_ids":[' + ids.join(",") + '],"req_fields":' + JSON.stringify(fields) + "}";
 }
 
+function rememberCoverSeasons(sourceId, album) {
+  const rawIds = anyList(album.album_series_ids);
+  const ids = [];
+  for (const value of rawIds) {
+    const id = typeof value === "number" && Number.isSafeInteger(value) ? String(value) : value;
+    if (!numericId(id) || ids.includes(id)) return null;
+    ids.push(id);
+  }
+  if (ids.length > seriesSeasonLimit) return null;
+  if (ids.length === 0) {
+    if (mapString(album, "album_id") !== "0" || mapString(album, "album_serial_count") !== "0"
+        || mapString(album, "series_in_album_order") !== "0") return null;
+    const info = { noAlbum: true };
+    cacheWrite("cover-seasons:" + sourceId, info, coverSeasonCacheMs);
+    return info;
+  }
+  if (!ids.includes(sourceId)) return null;
+  const count = parseInteger(mapString(album, "album_serial_count"));
+  const order = parseInteger(mapString(album, "series_in_album_order"));
+  const complete = count === ids.length;
+  for (const [index, id] of ids.entries()) {
+    const number = id === sourceId && order > 0 && order <= seasonLimit ? order : index + 1;
+    cacheWrite("cover-seasons:" + id, { number, count: ids.length, complete }, coverSeasonCacheMs);
+  }
+  return cacheRead("cover-seasons:" + sourceId);
+}
+
+function coverSeasonBadge(drama) {
+  if (!numericId(drama.sourceId) || drama.source && drama.source !== host.source) return drama;
+  const info = cacheRead("cover-seasons:" + drama.sourceId);
+  const parsed = parseSeason(displayTitle(drama));
+  const unit = parsed ? parsed.unit : "季";
+  const number = parsed && parsed.number || info && info.number || 0;
+  let label = number > 0 ? "第" + number + unit : "";
+  if (info && info.count > 0) {
+    label += (label ? " · " : "") + (info.complete && number <= info.count ? "共" : "已收录") + info.count + unit;
+  } else if (!label) {
+    label = info && info.noAlbum ? "未分季" : "季数待确认";
+  }
+  let original = typeof drama.badge === "string" ? drama.badge : "";
+  if (/^(?:第[0-9]+[季部]|共[0-9]+[季部]|已收录[0-9]+[季部]|未分季|季数待确认)(?:\s*·[^\n]*)?(?:\n|$)/.test(original)) {
+    original = original.includes("\n") ? original.slice(original.indexOf("\n") + 1) : "";
+  }
+  if (!original) {
+    const count = parseInteger(mapString(drama, "totalEpisode", "episodeCount", "episodes"));
+    original = count > 0 ? "共 " + count + " 集" : mapString(drama, "remark");
+  }
+  return Object.assign({}, drama, { badge: label + (original ? "\n" + original : "") });
+}
+
+function enrichCoverSeasons(dramas) {
+  const pending = [];
+  for (const drama of dramas) {
+    if (numericId(drama.sourceId) && (!drama.source || drama.source === host.source)
+        && cacheRead("cover-seasons:" + drama.sourceId) === null && !pending.includes(drama.sourceId)) {
+      pending.push(drama.sourceId);
+    }
+  }
+  const deadline = Date.now() + coverSeasonTimeoutMs;
+  for (let offset = 0; offset < pending.length && remainingMs(deadline) > 0; offset += seriesSeasonLimit) {
+    const ids = pending.slice(offset, offset + seriesSeasonLimit);
+    let data;
+    try {
+      const result = appRequest("POST", paths.seriesPack, null, seasonPackBody(ids, [
+        "series_id", "album_id", "album_serial_count", "series_in_album_order", "album_series_ids",
+      ]), { deadline });
+      data = nested(result, "data");
+    } catch (error) {
+      for (const id of ids) cacheWrite("cover-seasons:" + id, { unknown: true }, coverSeasonRetryMs);
+      host.log("hongguo.cover.seasons.unavailable " + JSON.stringify({ count: ids.length }));
+      break;
+    }
+    for (const id of ids) {
+      const row = nested(data, id);
+      const returnedId = mapString(nested(row, "base_info"), "series_id", "series_id_str");
+      if (returnedId === id && isRecord(row.album_info) && rememberCoverSeasons(id, row.album_info)) continue;
+      if (cacheRead("cover-seasons:" + id) === null) cacheWrite("cover-seasons:" + id, { unknown: true }, coverSeasonRetryMs);
+    }
+  }
+  return dramas.map(coverSeasonBadge);
+}
+
+function coverSeasonPage(page) {
+  return Object.assign({}, page, { items: enrichCoverSeasons(page.items) });
+}
+
+function coverSeasonDetail(sourceId) {
+  const result = detail(sourceId);
+  const id = sourceId.startsWith(legacySeriesPrefix) ? sourceId.slice(legacySeriesPrefix.length) : sourceId;
+  const drama = Object.assign({ sourceId: id }, result.drama);
+  return Object.assign({}, result, { drama: enrichCoverSeasons([drama])[0] });
+}
+
 function seasonDrama(sourceId, deadline) {
   let entry;
   try {
@@ -3244,7 +3343,9 @@ function seasons(sourceId) {
     "album_id", "album_title", "album_serial_count", "series_in_album_order", "album_series_ids",
   ]), { deadline });
   const ids = [];
-  for (const value of anyList(nested(result, "data", sourceId, "album_info").album_series_ids)) {
+  const album = nested(result, "data", sourceId, "album_info");
+  rememberCoverSeasons(sourceId, album);
+  for (const value of anyList(album.album_series_ids)) {
     const id = typeof value === "number" && Number.isInteger(value) ? String(value) : value;
     if (numericId(id)) {
       ids.push(id);
@@ -4946,17 +5047,17 @@ function sdkNativeAppMedia(videoId) {
 module.exports = {
   categories,
   validCategory,
-  catalogPage,
-  search,
-  detail,
+  catalogPage: (page, category) => coverSeasonPage(catalogPage(page, category)),
+  search: (page, query) => coverSeasonPage(search(page, query)),
+  detail: coverSeasonDetail,
   resolveMedia,
   suggestions,
   validRecommendation,
-  recommendations,
+  recommendations: (genre, cursor, seen) => coverSeasonPage(recommendations(genre, cursor, seen)),
   danmakuIds,
   danmaku,
   devices,
-  rankingPage,
+  rankingPage: (boardId, page) => coverSeasonPage(rankingPage(boardId, page)),
   seasons,
   coverAddress: coverAddressFor,
   needsExtraMetadata,
