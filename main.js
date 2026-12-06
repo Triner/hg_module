@@ -3225,21 +3225,23 @@ function coverSeasonBadge(drama) {
   const parsed = parseSeason(displayTitle(drama));
   const unit = parsed ? parsed.unit : "季";
   const number = parsed && parsed.number || info && info.number || 0;
-  let label = number > 0 ? "第" + number + unit : "";
+  const labels = number > 0 ? ["第" + number + unit] : [];
   if (info && info.count > 0) {
-    label += (label ? " · " : "") + (info.complete && number <= info.count ? "共" : "已收录") + info.count + unit;
-  } else if (!label) {
-    label = info && info.noAlbum ? "未分季" : "季数待确认";
+    labels.push((info.complete && number <= info.count ? "共" : "已收录") + info.count + unit);
+  } else if (labels.length === 0) {
+    labels.push(info && info.noAlbum ? "未分季" : "季数待确认");
   }
-  let original = typeof drama.badge === "string" ? drama.badge : "";
-  if (/^(?:第[0-9]+[季部]|共[0-9]+[季部]|已收录[0-9]+[季部]|未分季|季数待确认)(?:\s*·[^\n]*)?(?:\n|$)/.test(original)) {
-    original = original.includes("\n") ? original.slice(original.indexOf("\n") + 1) : "";
+  const previous = typeof drama.badge === "string" ? drama.badge.split("\n") : [];
+  while (previous.length > 0
+      && /^(?:第[0-9]+[季部]|共[0-9]+[季部]|已收录[0-9]+[季部]|未分季|季数待确认)(?:\s*·[^\n]*)?$/.test(previous[0].trim())) {
+    previous.shift();
   }
+  let original = previous.join("\n");
   if (!original) {
     const count = parseInteger(mapString(drama, "totalEpisode", "episodeCount", "episodes"));
     original = count > 0 ? "共 " + count + " 集" : mapString(drama, "remark");
   }
-  return Object.assign({}, drama, { badge: label + (original ? "\n" + original : "") });
+  return Object.assign({}, drama, { badge: labels.concat(original ? [original] : []).join("\n") });
 }
 
 function enrichCoverSeasons(dramas) {

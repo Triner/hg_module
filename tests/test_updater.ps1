@@ -203,4 +203,15 @@ $before = (Get-FileHash -LiteralPath $cachePath).Hash
 $result = Invoke-Updater $fixture
 Assert-True ($result.code -eq 0 -and (Get-FileHash -LiteralPath $cachePath).Hash -eq $before) 'Running application cache was changed'
 Write-Output 'PASS: recommendation cache is never migrated while the player is running'
-Write-Output ('All 12 updater checks passed. Fixtures: ' + $testRoot)
+$fixture = New-Fixture 'wide-recommendation-cache'
+$cachePath = Add-StaleRecommendationCache $fixture
+$cache = Get-Content -LiteralPath $cachePath -Raw -Encoding UTF8 | ConvertFrom-Json
+$wideLabel = [string][char]0x7b2c + '1' + [char]0x5b63 + ' ' + [char]0x00b7 + ' 3'
+$cache.catalogs.'hongguo|recommendation:find_drama'[0] | Add-Member -NotePropertyName badge -NotePropertyValue $wideLabel -Force
+Write-Json $cachePath $cache
+$result = Invoke-Updater $fixture
+Assert-True ($result.code -eq 0) 'Compact cover cache migration failed'
+$cache = Get-Content -LiteralPath $cachePath -Raw -Encoding UTF8 | ConvertFrom-Json
+Assert-True (-not $cache.catalogs.PSObject.Properties['hongguo|recommendation:find_drama']) 'Old wide season labels were kept'
+Write-Output 'PASS: compact-label updates invalidate old combined season lines'
+Write-Output ('All 13 updater checks passed. Fixtures: ' + $testRoot)

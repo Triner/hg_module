@@ -45,16 +45,16 @@ test('complete album data renders current and total seasons while retaining epis
   const { context, run, drama } = load();
   context.drama = drama('200');
   run(`rememberCoverSeasons('200', {album_id:'900',album_serial_count:3,album_series_ids:['100','200','300']});`);
-  assert.equal(run('coverSeasonBadge(drama).badge'), '第2季 · 共3季\n共 66 集');
+  assert.equal(run('coverSeasonBadge(drama).badge'), '第2季\n共3季\n共 66 集');
   context.drama = drama('100', '测试剧');
-  assert.equal(run('coverSeasonBadge(drama).badge'), '第1季 · 共3季\n共 66 集');
+  assert.equal(run('coverSeasonBadge(drama).badge'), '第1季\n共3季\n共 66 集');
 });
 
 test('inconsistent official count uses recorded seasons instead of inventing a complete total', () => {
   const { context, run, drama } = load();
   context.drama = drama('200');
   run(`rememberCoverSeasons('200', {album_id:'900',album_serial_count:4,album_series_ids:['100','200','300']});`);
-  assert.equal(run('coverSeasonBadge(drama).badge'), '第2季 · 已收录3季\n共 66 集');
+  assert.equal(run('coverSeasonBadge(drama).badge'), '第2季\n已收录3季\n共 66 集');
 });
 
 test('a missing season response preserves explicit Chinese season suffixes and does not assume one season', () => {
@@ -98,7 +98,7 @@ test('batch lookups retain 64-bit IDs without rounding them through JavaScript n
       album_id: '900', album_serial_count: 1, album_series_ids: ['7708645410700528665'],
     } } } };
   };
-  assert.equal(run('enrichCoverSeasons(items)[0].badge'), '第1季 · 共1季\n共 66 集');
+  assert.equal(run('enrichCoverSeasons(items)[0].badge'), '第1季\n共1季\n共 66 集');
 });
 
 test('a failed optional lookup does not fail the page or trigger a request for every card', () => {
@@ -146,7 +146,7 @@ test('existing badges are retained and enriching a card repeatedly never duplica
   context.drama = { ...drama('100'), badge: '更新至66集' };
   assert.equal(run('coverSeasonBadge(coverSeasonBadge(drama)).badge'), '第2季\n更新至66集');
   run(`rememberCoverSeasons('100', {album_id:'900',album_serial_count:2,album_series_ids:['200','100']});`);
-  assert.equal(run('coverSeasonBadge(coverSeasonBadge(drama)).badge'), '第2季 · 共2季\n更新至66集');
+  assert.equal(run('coverSeasonBadge(coverSeasonBadge(drama)).badge'), '第2季\n共2季\n更新至66集');
 });
 
 test('audio books and dramas belonging to another source do not acquire video season badges', () => {
@@ -175,7 +175,7 @@ test('embedded album metadata adds a badge without a separate network request', 
   const { context, run, calls } = load();
   context.row = { series_id: '200', series_title: '示例第二部', episode_cnt: 88,
     album_info: { album_id: '900', album_serial_count: 2, album_series_ids: ['100', '200'] } };
-  assert.equal(run(`dramaFromRow(row, '短剧').badge`), '第2部 · 共2部\n共 88 集');
+  assert.equal(run(`dramaFromRow(row, '短剧').badge`), '第2部\n共2部\n共 88 集');
   assert.equal(calls.length, 0);
 });
 
@@ -183,12 +183,21 @@ test('a missing season in the album cannot renumber the season written in the ti
   const { context, run, drama } = load();
   context.drama = drama('300', '示例第三季');
   run(`rememberCoverSeasons('300', {album_id:'900',album_serial_count:3,album_series_ids:['100','300'],series_in_album_order:3});`);
-  assert.equal(run('coverSeasonBadge(drama).badge'), '第3季 · 已收录2季\n共 66 集');
+  assert.equal(run('coverSeasonBadge(drama).badge'), '第3季\n已收录2季\n共 66 集');
 });
 
 test('official season order is used when the title does not include a season number', () => {
   const { context, run, drama } = load();
   context.drama = drama('300', '示例续篇');
   run(`rememberCoverSeasons('300', {album_id:'900',album_serial_count:3,album_series_ids:['100','300'],series_in_album_order:3});`);
-  assert.equal(run('coverSeasonBadge(drama).badge'), '第3季 · 已收录2季\n共 66 集');
+  assert.equal(run('coverSeasonBadge(drama).badge'), '第3季\n已收录2季\n共 66 集');
+});
+
+test('compact season lines fit narrow covers and migrate old labels without duplication', () => {
+  const { context, run, drama } = load();
+  context.drama = { ...drama('100'), badge: '第2季 · 已收录11季\n共 66 集' };
+  run(`rememberCoverSeasons('100', {album_id:'900',album_serial_count:2,album_series_ids:['200','100']});`);
+  const badge = run('coverSeasonBadge(coverSeasonBadge(drama)).badge');
+  assert.equal(badge, '第2季\n共2季\n共 66 集');
+  assert.ok(badge.split('\n').every(line => Array.from(line).length <= 10));
 });

@@ -287,7 +287,11 @@ function Repair-RecommendationCache {
     foreach ($property in @($cache.catalogs.PSObject.Properties)) {
         if (-not $property.Name.StartsWith('hongguo|recommendation:')) { continue }
         $missingBadge = @($property.Value | Where-Object { -not $_.badge })
-        if ($missingBadge.Count -gt 0) { $keys += $property.Name }
+        $wideSeasonBadge = @()
+        if ((Get-ModuleVersion $installed.version) -ge [version]'1.0.17') {
+            $wideSeasonBadge = @($property.Value | Where-Object { $_.badge -match '^\u7b2c[0-9]+[\u5b63\u90e8]\s*\u00b7' })
+        }
+        if ($missingBadge.Count -gt 0 -or $wideSeasonBadge.Count -gt 0) { $keys += $property.Name }
     }
     if ($keys.Count -eq 0) { return }
     foreach ($key in $keys) {
