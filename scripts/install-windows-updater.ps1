@@ -2,6 +2,7 @@
 param(
     [string]$ApplicationPath = 'D:\soft\com.yingshib.xg\guoapp.exe',
     [string]$ModuleDirectory = (Join-Path $env:APPDATA 'com.yingshib.xg\modules\hongguo'),
+    [string]$CatalogCachePath = (Join-Path $env:LOCALAPPDATA 'com.yingshib.xg\catalogs.json'),
     [string]$StateDirectory = (Join-Path $env:LOCALAPPDATA 'HongguoModuleUpdater'),
     [string]$Repository = 'Triner/hg_module',
     [string]$ShortcutPath,
@@ -53,7 +54,7 @@ if (-not $NoShortcut -and (Test-Path -LiteralPath $ShortcutPath)) {
 }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'update-module.ps1') -Destination $scriptPath -Force
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'uninstall-windows-updater.ps1') -Destination (Join-Path $StateDirectory 'uninstall-windows-updater.ps1') -Force
-$settings = [ordered]@{format=1;repository=$Repository;applicationPath=$ApplicationPath;moduleDirectory=$ModuleDirectory;stateDirectory=$StateDirectory}
+$settings = [ordered]@{format=1;repository=$Repository;applicationPath=$ApplicationPath;moduleDirectory=$ModuleDirectory;stateDirectory=$StateDirectory;catalogCachePath=$CatalogCachePath}
 [IO.File]::WriteAllText($configPath, ($settings | ConvertTo-Json), (New-Object Text.UTF8Encoding($false)))
 $powershell = Join-Path $PSHOME 'powershell.exe'
 $arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $scriptPath + '" -Config "' + $configPath + '"'

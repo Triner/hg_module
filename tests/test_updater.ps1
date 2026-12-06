@@ -153,4 +153,54 @@ Assert-True ((Get-Content -LiteralPath (Join-Path $fixture.state 'updater.log') 
 $installed = Get-Content -LiteralPath (Join-Path $fixture.module 'manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 Assert-True ($installed.version -eq $release.version) 'Update did not continue after recovery'
 Write-Output 'PASS: interrupted directory swap restores the previous module before retrying'
-Write-Output ('All 10 updater checks passed. Fixtures: ' + $testRoot)
+
+function Add-StaleRecommendationCache($Fixture) {
+    $settings = Get-Content -LiteralPath $Fixture.config -Raw -Encoding UTF8 | ConvertFrom-Json
+    $cachePath = Join-Path $Fixture.directory 'catalogs.json'
+    $settings | Add-Member -NotePropertyName 'catalogCachePath' -NotePropertyValue $cachePath
+    Write-Json $Fixture.config $settings
+    Write-Json $cachePath @{
+        version=3
+        catalogs=@{
+            'hongguo'=@(@{id='hongguo:1';title='Keep source library'})
+            'hongguo|recommendation:find_drama'=@(@{id='hongguo:1';title='Cached old card'})
+            'hongguo|recommendation:comic_series'=@(@{id='hongguo:2';badge='Known season badge'})
+            'another|recommendation:feed'=@(@{id='another:1';title='Keep another source'})
+        }
+        states=@{'hongguo|recommendation:find_drama'=@{page=4};'another|recommendation:feed'=@{page=2}}
+        recommendations=@{'hongguo|recommendation:find_drama'=@{page=4;seen=@('hongguo:1')};'another|recommendation:feed'=@{page=2}}
+        categories=@{hongguo=@(@{id='comic_series';name='Keep categories'})}
+    }
+    return $cachePath
+}
+
+$fixture = New-Fixture 'recommendation-cache'
+$cachePath = Add-StaleRecommendationCache $fixture
+$before = (Get-FileHash -LiteralPath $cachePath).Hash
+$result = Invoke-Updater $fixture
+Assert-True ($result.code -eq 0) ('Cache migration failed: ' + ($result.output | Out-String))
+$cache = Get-Content -LiteralPath $cachePath -Raw -Encoding UTF8 | ConvertFrom-Json
+Assert-True (-not $cache.catalogs.PSObject.Properties['hongguo|recommendation:find_drama']) 'Stale recommendation records were kept'
+Assert-True (-not $cache.states.PSObject.Properties['hongguo|recommendation:find_drama']) 'Stale recommendation cursor state was kept'
+Assert-True (-not $cache.recommendations.PSObject.Properties['hongguo|recommendation:find_drama']) 'Stale recommendation paging state was kept'
+Assert-True ($cache.catalogs.hongguo[0].title -eq 'Keep source library') 'Source library was changed'
+Assert-True ($cache.catalogs.'another|recommendation:feed'[0].title -eq 'Keep another source') 'Another source was changed'
+Assert-True ($cache.catalogs.'hongguo|recommendation:comic_series'[0].badge -eq 'Known season badge') 'Fresh season-aware cards were removed'
+Assert-True ($cache.categories.hongguo.Count -eq 1) 'Categories were changed'
+$backup = @(Get-ChildItem -LiteralPath (Join-Path $fixture.state 'catalog-backups') -File)
+Assert-True ($backup.Count -eq 1 -and (Get-FileHash -LiteralPath $backup[0].FullName).Hash -eq $before) 'Cache was not backed up byte-for-byte'
+$after = (Get-FileHash -LiteralPath $cachePath).Hash
+$result = Invoke-Updater $fixture
+Assert-True ($result.code -eq 0 -and (Get-FileHash -LiteralPath $cachePath).Hash -eq $after) 'Cache migration was not idempotent'
+Write-Output 'PASS: old recommendation cache is backed up and invalidated without touching other records'
+
+$fixture = New-Fixture 'running-recommendation-cache'
+$cachePath = Add-StaleRecommendationCache $fixture
+$settings = Get-Content -LiteralPath $fixture.config -Raw -Encoding UTF8 | ConvertFrom-Json
+$settings.applicationPath = Join-Path $PSHOME 'powershell.exe'
+Write-Json $fixture.config $settings
+$before = (Get-FileHash -LiteralPath $cachePath).Hash
+$result = Invoke-Updater $fixture
+Assert-True ($result.code -eq 0 -and (Get-FileHash -LiteralPath $cachePath).Hash -eq $before) 'Running application cache was changed'
+Write-Output 'PASS: recommendation cache is never migrated while the player is running'
+Write-Output ('All 12 updater checks passed. Fixtures: ' + $testRoot)

@@ -26,7 +26,7 @@ function Write-UpdateLog([string]$Message) {
 
 function Write-JsonFile([string]$Path, $Value) {
     $temporary = $Path + '.new'
-    [IO.File]::WriteAllText($temporary, ($Value | ConvertTo-Json -Depth 12), (New-Object Text.UTF8Encoding($false)))
+    [IO.File]::WriteAllText($temporary, ($Value | ConvertTo-Json -Depth 100), (New-Object Text.UTF8Encoding($false)))
     if (Test-Path -LiteralPath $Path) {
         [IO.File]::Replace($temporary, $Path, [NullString]::Value)
     } else {
@@ -268,6 +268,45 @@ function Install-PendingUpdate {
     }
 }
 
+function Repair-RecommendationCache {
+    if ($CheckOnly -or (Test-ApplicationRunning)) { return }
+    $installed = Get-InstalledManifest
+    if ((Get-ModuleVersion $installed.version) -lt [version]'1.0.16') { return }
+    $cachePath = $script:Settings.catalogCachePath
+    if (-not $cachePath) {
+        $standardModule = Join-Path $env:APPDATA 'com.yingshib.xg\modules\hongguo'
+        if (-not [string]::Equals($script:Settings.moduleDirectory, $standardModule, [StringComparison]::OrdinalIgnoreCase)) { return }
+        $cachePath = Join-Path $env:LOCALAPPDATA 'com.yingshib.xg\catalogs.json'
+    }
+    if (-not (Test-Path -LiteralPath $cachePath -PathType Leaf)) { return }
+    if ((Get-Item -LiteralPath $cachePath).Length -gt 33554432) { throw 'Recommendation cache is too large to migrate' }
+    $before = (Get-FileHash -LiteralPath $cachePath -Algorithm SHA256).Hash
+    $cache = Get-Content -LiteralPath $cachePath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($cache.version -notin @(2, 3) -or -not $cache.catalogs) { return }
+    $keys = @()
+    foreach ($property in @($cache.catalogs.PSObject.Properties)) {
+        if (-not $property.Name.StartsWith('hongguo|recommendation:')) { continue }
+        $missingBadge = @($property.Value | Where-Object { -not $_.badge })
+        if ($missingBadge.Count -gt 0) { $keys += $property.Name }
+    }
+    if ($keys.Count -eq 0) { return }
+    foreach ($key in $keys) {
+        $cache.catalogs.PSObject.Properties.Remove($key)
+        if ($cache.states) { $cache.states.PSObject.Properties.Remove($key) }
+        if ($cache.recommendations) { $cache.recommendations.PSObject.Properties.Remove($key) }
+    }
+    if ((Test-ApplicationRunning) -or (Get-FileHash -LiteralPath $cachePath -Algorithm SHA256).Hash -ne $before) {
+        Write-UpdateLog 'Recommendation cache changed during preparation; refresh deferred.'
+        return
+    }
+    $backups = Join-Path $script:Settings.stateDirectory 'catalog-backups'
+    $null = New-Item -ItemType Directory -Path $backups -Force
+    $backup = Join-Path $backups ('catalogs-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.json')
+    Copy-Item -LiteralPath $cachePath -Destination $backup
+    Write-JsonFile $cachePath $cache
+    Write-UpdateLog ('Refreshed ' + $keys.Count + ' stale hongguo recommendation list(s); cache backup: ' + $backup)
+}
+
 try {
     $script:Settings = Get-Content -LiteralPath $Config -Encoding UTF8 -Raw | ConvertFrom-Json
     if ($script:Settings.repository -notmatch '^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$') { throw 'Invalid GitHub repository configuration' }
@@ -292,8 +331,10 @@ try {
             }
         }
         $null = Get-InstalledManifest
+        Repair-RecommendationCache
         if (-not $SkipNetwork) { Receive-Update }
         Install-PendingUpdate
+        Repair-RecommendationCache
     }
 } catch {
     $script:ExitCode = 1
