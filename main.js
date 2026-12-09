@@ -2607,7 +2607,7 @@ function selectAppMedia(model) {
     throw new Error("红果 App 媒体密钥不可用: " + message(keyError));
   }
   if (addressError !== null) throw new Error("红果 App 媒体地址不可用: " + message(addressError));
-  const noMedia = (detail) => failure("红果 App 未返回兼容的媒体：" + detail, { noCompatibleMedia: true });
+  const noMedia = (detail, extra) => failure("红果 App 未返回兼容的媒体：" + detail, Object.assign({ noCompatibleMedia: true }, extra));
   if (variants.length === 0) {
     throw noMedia("没有返回任何线路");
   }
@@ -2615,9 +2615,9 @@ function selectAppMedia(model) {
     throw noMedia("返回的线路都没有播放地址");
   }
   if (unaddressed === 0) {
-    throw noMedia("已跳过不支持的编码");
+    throw noMedia("已跳过不支持的编码", { unsupportedCodec: true });
   }
-  throw noMedia("已跳过不支持的编码，其余线路没有播放地址");
+  throw noMedia("已跳过不支持的编码，其余线路没有播放地址", { unsupportedCodec: true });
 }
 
 function prepareVideoMedia(media) {
@@ -4793,7 +4793,9 @@ function sdkBinaryBody(bytes) {
   return raw;
 }
 
-function sdkMP4FallbackUrl(value) {
+function sdkMP4FallbackUrl(value, options) {
+  const codecType = options && options.codecType !== undefined ? String(options.codecType) : "";
+  const dropEncodeTag = !!(options && options.dropEncodeTag);
   const fragment = value.indexOf("#");
   if (fragment >= 0) value = value.slice(0, fragment);
   const queryAt = value.indexOf("?");
@@ -4801,47 +4803,44 @@ function sdkMP4FallbackUrl(value) {
   const parts = queryAt >= 0 ? value.slice(queryAt + 1).split("&") : [];
   const query = [];
   let formatted = false;
+  let coded = false;
   for (const part of parts) {
     if (part === "") continue;
     const equals = part.indexOf("=");
-    const key = decodeURIComponent(equals >= 0 ? part.slice(0, equals) : part);
-    // force_fids belongs to the original DASH model. Retaining it while
-    // requesting MP4 can select a source MOV instead of playable renditions.
+    const rawKey = equals >= 0 ? part.slice(0, equals) : part;
+    let key = rawKey;
+    try { key = decodeURIComponent(rawKey); } catch (error) {}
+    // force_fids belongs to the original model. Retaining it while requesting
+    // MP4 or a compatible codec can select a broken source MOV or keep the
+    // original unsupported bytevc2 rendition.
     if (key === "force_fids") continue;
+    if (dropEncodeTag && key === "encode_user_tag") continue;
     if (key === "format_type") {
       if (!formatted) query.push("format_type=mp4");
       formatted = true;
+    } else if (codecType !== "" && key === "codec_type") {
+      if (!coded) query.push("codec_type=" + codecType);
+      coded = true;
     } else {
       query.push(part);
     }
   }
   if (!formatted) query.push("format_type=mp4");
+  if (codecType !== "" && !coded) query.push("codec_type=" + codecType);
   return base + "?" + query.join("&");
 }
 
-function sdkFallbackMedia(model, deadline) {
-  let fallback = model.fallback_api;
-  if (typeof fallback === "string") {
-    try { fallback = parseJson(fallback); } catch (error) {}
-  }
-  if (isRecord(fallback)) fallback = mapString(fallback, "fallback_api");
-  if (Array.isArray(fallback)) fallback = fallback[0];
-  if (typeof fallback !== "string" || fallback.length > 8192) throw new Error("红果未提供备用播放入口");
-  const address = host.parseUrl(fallback);
-  if (address.scheme !== "https" || address.hostname !== "vas-lf-x.snssdk.com"
-      || address.userInfo || address.port && address.port !== "443" || !address.path.startsWith("/video/fplay/")) {
-    throw new Error("红果备用播放入口不受支持");
-  }
-  // Long-form models may offer DASH-only tracks. Ask the same episode's
-  // supplied playback endpoint for a muxed MP4 supported by existing cores.
-  fallback = sdkMP4FallbackUrl(fallback);
+function sdkFallbackMediaOnce(model, fallback, address, deadline, options) {
+  const url = sdkMP4FallbackUrl(fallback, options);
   const timeout = deadline ? Math.min(3500, remainingMs(deadline)) : appRequestTimeoutMs;
   if (timeout <= 0) throw new Error("红果备用播放入口请求超时");
   const response = host.fetch({
-    method: "GET", url: fallback, timeoutMs: timeout, limit: responseLimit, anyStatus: true,
+    method: "GET", url, timeoutMs: timeout, limit: responseLimit, anyStatus: true,
     headers: { "User-Agent": appUserAgent, Accept: "application/json" },
   });
-  host.log("hongguo.sdk.fallback " + JSON.stringify({ host: address.hostname, status: response.status, bodyLength: response.body.length }));
+  const logFields = { host: address.hostname, status: response.status, bodyLength: response.body.length };
+  if (options && options.codecType !== undefined) logFields.codecType = String(options.codecType);
+  host.log("hongguo.sdk.fallback " + JSON.stringify(logFields));
   if (response.status !== 200) throw failure("红果备用播放入口 HTTP " + response.status, {
     sdkRouteNoRetry: [401, 403, 429, 451].includes(response.status),
   });
@@ -4860,6 +4859,40 @@ function sdkFallbackMedia(model, deadline) {
     throw new Error("红果备用片源编号或完整时长不匹配");
   }
   return selectAppMedia(info);
+}
+
+function sdkFallbackMedia(model, deadline, options) {
+  let fallback = model.fallback_api;
+  if (typeof fallback === "string") {
+    try { fallback = parseJson(fallback); } catch (error) {}
+  }
+  if (isRecord(fallback)) fallback = mapString(fallback, "fallback_api");
+  if (Array.isArray(fallback)) fallback = fallback[0];
+  if (typeof fallback !== "string" || fallback.length > 8192) throw new Error("红果未提供备用播放入口");
+  const address = host.parseUrl(fallback);
+  if (address.scheme !== "https" || address.hostname !== "vas-lf-x.snssdk.com"
+      || address.userInfo || address.port && address.port !== "443" || !address.path.startsWith("/video/fplay/")) {
+    throw new Error("红果备用播放入口不受支持");
+  }
+  // Long-form models may offer DASH-only tracks, and some devices receive
+  // bytevc2-only models. Ask the same episode's supplied playback endpoint for
+  // a muxed MP4 with a codec supported by existing cores (H.265 first to keep
+  // 1080p, then H.264 without encode_user_tag as a universal fallback).
+  const compatibleOnly = !!(options && options.compatibleCodec);
+  const attempts = compatibleOnly
+    ? [{ codecType: "1" }, { codecType: "0", dropEncodeTag: true }]
+    : [null, { codecType: "1" }, { codecType: "0", dropEncodeTag: true }];
+  let lastError = null;
+  for (let index = 0; index < attempts.length; index++) {
+    try {
+      return sdkFallbackMediaOnce(model, fallback, address, deadline, attempts[index]);
+    } catch (error) {
+      lastError = error;
+      const retryable = compatibleOnly ? error && error.noCompatibleMedia : error && error.unsupportedCodec;
+      if (!retryable || index === attempts.length - 1) throw error;
+    }
+  }
+  throw lastError;
 }
 
 function sdkPlaybackPayload(videoId, route) {
@@ -4937,7 +4970,14 @@ function sdkRequest(session, profile, sdk, payload, route, deadline) {
   if (isRecord(model.dynamic_video) && (!model.video_list || Object.keys(model.video_list).length === 0)) {
     return sdkFallbackMedia(model, deadline);
   }
-  return selectAppMedia(model);
+  try {
+    return selectAppMedia(model);
+  } catch (error) {
+    if (error && error.unsupportedCodec && model.fallback_api) {
+      return sdkFallbackMedia(model, deadline, { compatibleCodec: true });
+    }
+    throw error;
+  }
 }
 
 function sdkPlaybackMedia(session, profile, videoId) {

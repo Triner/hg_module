@@ -122,4 +122,170 @@ test('MP4 negotiation drops DASH file restrictions while preserving opaque query
   assert.equal(run('sdkMP4FallbackUrl(url)'), base + '?ptoken=a%2Bb%2Fc%3D&other_force_fids=keep&format_type=mp4');
   context.url = base;
   assert.equal(run('sdkMP4FallbackUrl(url)'), base + '?format_type=mp4');
+  context.url = base + '?ptoken=a%2Bb%2Fc%3D&codec_type=4&%63odec_type=4&encode_user_tag=only_roi_vcube_improve_1&force_fids=abc';
+  assert.equal(
+    run('sdkMP4FallbackUrl(url, { codecType: "1" })'),
+    base + '?ptoken=a%2Bb%2Fc%3D&codec_type=1&encode_user_tag=only_roi_vcube_improve_1&format_type=mp4'
+  );
+  assert.equal(
+    run('sdkMP4FallbackUrl(url, { codecType: "0", dropEncodeTag: true })'),
+    base + '?ptoken=a%2Bb%2Fc%3D&codec_type=0&format_type=mp4'
+  );
+});
+
+test('compatible codec fallback requests H.265 first and falls back to H.264 without encode_user_tag', () => {
+  const { context, host, run, logs, address } = load();
+  context.model = {
+    video_id: 'internal-video-one',
+    video_duration: 48.234,
+    video_list: [
+      { codec_type: 'bytevc2', definition: '1080p', main_url: Buffer.from(address).toString('base64'), encrypt: false },
+    ],
+    fallback_api: {
+      fallback_api: 'https://vas-lf-x.snssdk.com/video/fplay/1/opaque/internal-video-one?codec_type=4&encode_user_tag=only_roi_vcube_improve_1&force_fids=abc&ptoken=secret-token-value',
+    },
+  };
+  assert.throws(() => run('selectAppMedia(model)'), err => err.noCompatibleMedia === true && err.unsupportedCodec === true);
+
+  // Case 1: codec_type=1 returns 1080p H.265 immediately
+  const requests = [];
+  const h265Info = {
+    video_id: 'internal-video-one',
+    video_duration: 48.234,
+    video_list: {
+      video_1: { main_url: Buffer.from(address).toString('base64'), codec_type: 'h265', definition: '1080p', vwidth: 1080, vheight: 1920, encrypt: false },
+    },
+  };
+  host.fetch = request => {
+    requests.push(request);
+    return { status: 200, body: JSON.stringify({ code: 0, video_info: { code: 0, data: h265Info } }) };
+  };
+  const media1 = run('sdkFallbackMedia(model, undefined, { compatibleCodec: true })');
+  assert.equal(requests.length, 1);
+  const url1 = new URL(requests[0].url);
+  assert.equal(url1.searchParams.get('codec_type'), '1');
+  assert.equal(url1.searchParams.get('format_type'), 'mp4');
+  assert.equal(url1.searchParams.get('encode_user_tag'), 'only_roi_vcube_improve_1');
+  assert.equal(url1.searchParams.has('force_fids'), false);
+  assert.equal(media1.url, address);
+  assert.equal(media1.quality, 1080);
+  assert.ok(logs.every(line => !line.includes('secret-token-value')));
+
+  // Case 2: codec_type=1 still returns bytevc2-only -> retries codec_type=0 without encode_user_tag
+  requests.length = 0;
+  const h264Address = 'https://media.qznovelvod.com/episode-h264.mp4';
+  const bytevc2Info = {
+    video_id: 'internal-video-one',
+    video_duration: 48.234,
+    video_list: {
+      video_1: { main_url: Buffer.from(address).toString('base64'), codec_type: 'bytevc2', definition: '1080p', encrypt: false },
+    },
+  };
+  const h264Info = {
+    video_id: 'internal-video-one',
+    video_duration: 48.234,
+    video_list: {
+      video_1: { main_url: Buffer.from(h264Address).toString('base64'), codec_type: 'h264', definition: '720p', vwidth: 720, vheight: 1280, encrypt: false },
+    },
+  };
+  host.fetch = request => {
+    requests.push(request);
+    const u = new URL(request.url);
+    const data = u.searchParams.get('codec_type') === '0' ? h264Info : bytevc2Info;
+    return { status: 200, body: JSON.stringify({ code: 0, video_info: { code: 0, data } }) };
+  };
+  const media2 = run('sdkFallbackMedia(model, undefined, { compatibleCodec: true })');
+  assert.equal(requests.length, 2);
+  const url2 = new URL(requests[1].url);
+  assert.equal(url2.searchParams.get('codec_type'), '0');
+  assert.equal(url2.searchParams.has('encode_user_tag'), false);
+  assert.equal(url2.searchParams.has('force_fids'), false);
+  assert.equal(media2.url, h264Address);
+  assert.equal(media2.quality, 720);
+});
+
+test('DASH fallback also falls back to compatible codec if initial MP4 response is bytevc2-only', () => {
+  const { context, host, run, address } = load();
+  const requests = [];
+  const bytevc2Info = {
+    video_id: 'internal-video-one',
+    video_duration: 66,
+    video_list: {
+      video_1: { main_url: Buffer.from(address).toString('base64'), codec_type: 'bytevc2', definition: '1080p', encrypt: false },
+    },
+  };
+  const h265Address = 'https://media.qznovelvod.com/episode-h265.mp4';
+  const h265Info = {
+    video_id: 'internal-video-one',
+    video_duration: 66,
+    video_list: {
+      video_1: { main_url: Buffer.from(h265Address).toString('base64'), codec_type: 'h265', definition: '1080p', encrypt: false },
+    },
+  };
+  host.fetch = request => {
+    requests.push(request);
+    const u = new URL(request.url);
+    const data = u.searchParams.get('codec_type') === '1' ? h265Info : bytevc2Info;
+    return { status: 200, body: JSON.stringify({ code: 0, video_info: { code: 0, data } }) };
+  };
+  const media = run('sdkFallbackMedia(model)');
+  assert.equal(requests.length, 2);
+  assert.equal(new URL(requests[0].url).searchParams.has('codec_type'), false);
+  assert.equal(new URL(requests[1].url).searchParams.get('codec_type'), '1');
+  assert.equal(media.url, h265Address);
+});
+
+test('sdkRequest recovers from a bytevc2-only primary model using fallback_api without failing the route', () => {
+  const { host, run, address } = load();
+  host.reserve = () => 1;
+  host.utf8Encode = text => new Uint8Array(Buffer.from(text));
+  const h265Address = 'https://media.qznovelvod.com/episode-h265-from-route.mp4';
+  const requests = [];
+  host.fetch = request => {
+    requests.push(request);
+    if (request.method === 'POST') {
+      return {
+        status: 200,
+        body: JSON.stringify({
+          code: 0,
+          data: {
+            video_model: JSON.stringify({
+              video_id: 'internal-video-one',
+              video_duration: 48.234,
+              video_list: [
+                { codec_type: 'bytevc2', definition: '1080p', main_url: Buffer.from(address).toString('base64'), encrypt: false },
+              ],
+              fallback_api: {
+                fallback_api: 'https://vas-lf-x.snssdk.com/video/fplay/1/opaque/internal-video-one?codec_type=4&force_fids=abc&ptoken=tok',
+              },
+            }),
+          },
+        }),
+      };
+    }
+    return {
+      status: 200,
+      body: JSON.stringify({
+        code: 0,
+        video_info: {
+          code: 0,
+          data: {
+            video_id: 'internal-video-one',
+            video_duration: 48.234,
+            video_list: {
+              video_1: { main_url: Buffer.from(h265Address).toString('base64'), codec_type: 'h265', definition: '1080p', encrypt: false },
+            },
+          },
+        },
+      }),
+    };
+  };
+  run(`signPlaybackV5 = (base) => ({ url: base, headers: {} });`);
+  const media = run(`sdkRequest({ publicProfile: true, sequence: 0 }, { iid: '1', device_id: '2' }, false, sdkPlaybackPayload('7704236589773245464', sdkModelRoutes[0]), sdkModelRoutes[0])`);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].method, 'POST');
+  assert.equal(requests[1].method, 'GET');
+  assert.equal(new URL(requests[1].url).searchParams.get('codec_type'), '1');
+  assert.equal(media.url, h265Address);
+  assert.equal(media.quality, 1080);
 });
