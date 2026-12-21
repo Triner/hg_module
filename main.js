@@ -1475,13 +1475,14 @@ function appQuery(deviceId, installId) {
 }
 
 function registerDevice() {
+  const cdid = uuidLike();
   const header = {
     display_name: "红果免费短剧", aid: 8662, app_version: "7.4.5.32", version_code: 74532,
     manifest_version_code: 74532, update_version_code: 74532, channel: "update_64", package: "com.phoenix.read",
     app_language: "zh", os: "Android", os_version: "16", os_api: 36, device_model: "25053RT47C",
     device_brand: "Redmi", device_manufacturer: "Xiaomi", cpu_abi: "arm64-v8a", density_dpi: 520,
     display_density: "xxhdpi", resolution: "2772x1280", language: "zh", timezone: 8, access: "wifi",
-    openudid: randomHex(8), clientudid: uuidLike(), cdid: uuidLike(),
+    openudid: randomHex(8), clientudid: uuidLike(), cdid,
     region: "CN", tz_name: "Asia/Shanghai", tz_offset: 28800, sim_region: "cn", device_platform: "android",
     not_request_sender: 0, is_system_app: 0, sdk_flavor: "china", rom: "OS2.0", rom_version: "BP2A.250605.031.A3",
   };
@@ -1517,7 +1518,7 @@ function registerDevice() {
   if (!numericId(deviceId) || !numericId(installId) || deviceId === "0" || installId === "0") {
     throw failure("红果设备注册未返回设备号", { rejection: true });
   }
-  return { deviceId, installId };
+  return { deviceId, installId, cdid };
 }
 
 function ensureDevice(helper, rejected) {
@@ -1554,6 +1555,7 @@ function ensureDevice(helper, rejected) {
       state.deviceId = registered.deviceId;
       state.installId = registered.installId;
       state.registered = true;
+      state.sdkCdid = registered.cdid || "";
     }
     writeState(state);
   });
@@ -4272,7 +4274,9 @@ function restoreCatalogState(raw) {
     version: 1, deviceId: raw.deviceId, installId: raw.installId, registered: raw.registered === true,
     helperDeviceId: typeof raw.helperDeviceId === "string" ? raw.helperDeviceId : "",
     helperInstallId: typeof raw.helperInstallId === "string" ? raw.helperInstallId : "",
-    helperRegistered: raw.helperRegistered === true, feeds: {},
+    helperRegistered: raw.helperRegistered === true,
+    sdkCdid: typeof raw.sdkCdid === "string" && raw.sdkCdid.length <= 64 ? raw.sdkCdid : "",
+    feeds: {},
   };
   if (!numericId(state.helperDeviceId) || !numericId(state.helperInstallId)) {
     state.helperDeviceId = newDeviceId();
@@ -4564,6 +4568,8 @@ const sdkTokenPath = "/sdi/get_token";
 const sdkModelPath = "/novel/player/video_model/v1/";
 const sdkSessionTTL = 30 * minuteMs;
 const sdkModelRouteTTL = 5 * minuteMs;
+const sdkDeviceRotations = 2;
+const sdkDeviceRotatePauseMs = 5 * minuteMs;
 const sdkModelRoutes = [
   { id: "sinfonline-single", url: appBaseUrl + sdkModelPath, single: true, platform: 3 },
   { id: "sinfonline-multi", url: appBaseUrl + paths.videoModelLegacy, single: false, platform: 1024 },
@@ -5025,13 +5031,18 @@ function sdkPublicAppMedia(videoId) {
     const profile = sdkPlaybackProfile(readState());
     const cacheKey = "sdk-public-session:" + profile.device_id;
     const session = cacheRead(cacheKey) || { publicProfile: true, sequence: 0 };
-    const media = sdkPlaybackMedia(session, profile, videoId);
-    cacheWrite(cacheKey, session, sdkSessionTTL);
-    return media;
+    try {
+      const media = sdkPlaybackMedia(session, profile, videoId);
+      cacheWrite(cacheKey, session, sdkSessionTTL);
+      return media;
+    } catch (error) {
+      if (error.sdkSessionExpired) host.cacheSet(cacheKey, null, 0);
+      throw error;
+    }
   });
 }
 
-function sdkAppMedia(videoId) {
+function sdkTryAppMedia(videoId) {
   let publicError;
   try {
     return sdkPublicAppMedia(videoId);
@@ -5043,9 +5054,42 @@ function sdkAppMedia(videoId) {
   try {
     return sdkNativeAppMedia(videoId);
   } catch (error) {
-    if (error.directMessage) throw error;
+    if (error.directMessage || error.backoff || error.loginRequired || error.sdkRouteNoRetry) throw error;
     error.message = "兼容签名：" + message(publicError) + "；SDK 会话：" + message(error);
+    error.sdkSessionExpired = Boolean(publicError.sdkSessionExpired && (error.sdkSessionExpired || error.sdkSessionRejected));
     throw error;
+  }
+}
+
+function sdkAppMedia(videoId) {
+  let rotations = 0;
+  for (;;) {
+    const beforeState = readState();
+    const initialDeviceId = beforeState ? deviceOf(beforeState, false)[0] : "";
+    try {
+      return sdkTryAppMedia(videoId);
+    } catch (error) {
+      if (!error.sdkSessionExpired || error.directMessage || error.backoff || error.loginRequired || error.sdkRouteNoRetry) {
+        throw error;
+      }
+      if (rotations >= sdkDeviceRotations) {
+        host.cacheSet("sdk-device-rotate-pause", "1", sdkDeviceRotatePauseMs);
+        throw error;
+      }
+      const afterState = readState();
+      const rejected = initialDeviceId || (afterState ? deviceOf(afterState, false)[0] : "");
+      if (!rejected || host.cacheGet("sdk-device-rotate-pause") !== null) {
+        throw error;
+      }
+      try {
+        host.log("hongguo.sdk.device.rotate");
+        ensureDevice(false, rejected);
+      } catch (rotateError) {
+        error.message = message(error) + "；更换设备未成功：" + message(rotateError);
+        throw error;
+      }
+      rotations++;
+    }
   }
 }
 

@@ -137,3 +137,83 @@ test('public endpoint preferences cannot overwrite native SDK endpoint preferenc
     sdkPlaybackMedia({}, {device_id:'123'}, '200');`);
   assert.deepEqual(Array.from(run('routes')), ['sinfonline-single', 'reading-single']);
 });
+
+test('both profiles returning empty responses rotate the primary device, sync sdkCdid, and recover', () => {
+  const { run, logs } = load();
+  run(`const state = {version:1,deviceId:'111',installId:'222',registered:true,sdkCdid:'old-cdid'};
+    writeState(state);
+    globalThis.seenDevices = [];
+    globalThis.seenCdids = [];
+    globalThis.registerCalls = 0;
+    registerDevice = () => {
+      registerCalls++;
+      return {deviceId:'333',installId:'444',cdid:'registered-cdid'};
+    };
+    sdkPlaybackMedia = (session, profile) => {
+      seenDevices.push(profile.device_id + ':' + (session.publicProfile ? 'public' : 'sdk'));
+      seenCdids.push(profile.cdid);
+      if (profile.device_id === '111') {
+        throw failure('HTTP 200 empty', {sdkSessionExpired:true});
+      }
+      return {url:'https://media.example/recovered.mp4'};
+    };
+    sdkRequest = () => ({status:200,token:'tok'});`);
+  assert.equal(run(`sdkAppMedia('100').url`), 'https://media.example/recovered.mp4');
+  assert.equal(run('registerCalls'), 1);
+  assert.deepEqual(Array.from(run('seenDevices')), ['111:public', '111:sdk', '333:public']);
+  assert.equal(run('seenCdids[0]'), 'old-cdid');
+  assert.equal(run('seenCdids[2]'), 'registered-cdid');
+  assert.equal(run('readState().deviceId'), '333');
+  assert.equal(run('readState().installId'), '444');
+  assert.equal(run('readState().sdkCdid'), 'registered-cdid');
+  assert.ok(logs.includes('hongguo.sdk.device.rotate'));
+
+  run(`host.cacheSet('state', null, 0);
+    restoreCatalogState({version:1,deviceId:'333',installId:'444',registered:true,sdkCdid:'registered-cdid',feeds:{}});`);
+  assert.equal(run('readState().sdkCdid'), 'registered-cdid');
+});
+
+test('device rotation retries up to two fresh devices before pausing and skips non-empty failures', () => {
+  const { run, entries } = load();
+  run(`writeState({version:1,deviceId:'111',installId:'222',registered:true,sdkCdid:'old-cdid'});
+    globalThis.registerCalls = 0;
+    registerDevice = () => {
+      registerCalls++;
+      return {deviceId:String(300 + registerCalls),installId:String(400 + registerCalls),cdid:'cdid-' + registerCalls};
+    };
+    sdkPublicAppMedia = () => {throw failure('timeout', {});};
+    sdkNativeAppMedia = () => {throw failure('timeout', {});};`);
+  assert.throws(() => run(`sdkAppMedia('100')`), /timeout/);
+  assert.equal(run('registerCalls'), 0);
+
+  run(`sdkPublicAppMedia = () => {throw failure('empty-public', {sdkSessionExpired:true});};
+    sdkNativeAppMedia = () => {throw failure('empty-sdk', {sdkSessionExpired:true});};`);
+  assert.throws(() => run(`sdkAppMedia('100')`), /empty-sdk/);
+  assert.equal(run('registerCalls'), 2);
+  assert.equal(entries.has('sdk-device-rotate-pause'), true);
+  assert.throws(() => run(`sdkAppMedia('100')`), /empty-sdk/);
+  assert.equal(run('registerCalls'), 2);
+});
+
+test('concurrent failure on an already rotated device reuses the fresh device without double registration', () => {
+  const { run } = load();
+  run(`writeState({version:1,deviceId:'111',installId:'222',registered:true,sdkCdid:'old-cdid'});
+    globalThis.registerCalls = 0;
+    registerDevice = () => {
+      registerCalls++;
+      return {deviceId:'999',installId:'888'};
+    };
+    let attempt = 0;
+    sdkPublicAppMedia = () => {
+      attempt++;
+      if (attempt === 1) {
+        // Simulate another concurrent request finishing device rotation while this attempt failed on 111.
+        writeState({version:1,deviceId:'333',installId:'444',registered:true,sdkCdid:'fresh-cdid'});
+        throw failure('empty-public', {sdkSessionExpired:true});
+      }
+      return {url:'https://media.example/' + readState().deviceId + '.mp4'};
+    };
+    sdkNativeAppMedia = () => {throw failure('empty-sdk', {sdkSessionExpired:true});};`);
+  assert.equal(run(`sdkAppMedia('100').url`), 'https://media.example/333.mp4');
+  assert.equal(run('registerCalls'), 0);
+});
