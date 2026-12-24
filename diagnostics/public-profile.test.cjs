@@ -98,6 +98,14 @@ test('public signing emits all six headers and signs the exact transmitted body'
   assert.equal(signed.headers['X-Gorgon'].slice(8, 12), '4001');
 });
 
+test('native SDK context uses clean zero flags for playback while keeping flag 2 for SDI token bootstrap', () => {
+  const { run } = load();
+  const playbackFlags = Array.from(run(`sdkContext({nonce:'n',started:1,sequence:0,token:'tok'}, {device_id:'123',os_version:'16',device_type:'25053RT47C',device_brand:'Redmi',version_name:'7.4.5.32'}, 1800000000000, false).flags`));
+  const tokenFlags = Array.from(run(`sdkContext({nonce:'n',started:1,sequence:0,token:''}, {device_id:'123',os_version:'16',device_type:'25053RT47C',device_brand:'Redmi',version_name:'7.4.5.32'}, 1800000000000, true).flags`));
+  assert.deepEqual(playbackFlags, [0, 0, 0, 0, 0, 0, 0, 0]);
+  assert.deepEqual(tokenFlags, [2, 0, 0, 0, 0, 0, 0, 0]);
+});
+
 test('public requests reuse their own session without the SDK token bootstrap', () => {
   const { run } = load();
   run(`ensureDevice = () => {};
@@ -107,23 +115,51 @@ test('public requests reuse their own session without the SDK token bootstrap', 
       calls.push({sdk, publicProfile:session.publicProfile, sequence:++session.sequence, videoId:payload.video_id});
       return {url:'https://media.example/video.mp4'};
     };
-    sdkAppMedia('100'); sdkAppMedia('200');`);
+    sdkPublicAppMedia('100'); sdkPublicAppMedia('200');`);
   assert.equal(run('calls.length'), 2);
   assert.equal(run('calls.every(call => call.publicProfile && !call.sdk)'), true);
   assert.deepEqual(Array.from(run('calls.map(call => call.sequence)')), [1, 2]);
 });
 
-test('transient public failure falls back to the native SDK but explicit refusals do not', () => {
+test('native SDK session is primary, refreshes an expired cached session once, and falls back to public profile only on failure', () => {
+  const { run, logs } = load();
+  run(`ensureDevice = () => {};
+    readState = () => ({deviceId:'123',installId:'456',sdkCdid:'synthetic-cdid'});
+    globalThis.tokenBoots = 0;
+    globalThis.publicCalls = 0;
+    sdkPublicAppMedia = () => { publicCalls++; return {url:'https://media.example/public.mp4'}; };
+    sdkRequest = (session, profile, sdk, payload) => {
+      if (sdk) { tokenBoots++; return {status:200, token:'tok-' + tokenBoots}; }
+      const vid = payload.video_id || payload.mixed_video_id_map['1004'][0];
+      if (vid === '200' && session.token === 'tok-1') throw failure('stale-token-empty', {sdkSessionExpired:true});
+      return {url:'https://media.example/' + session.token + '.mp4'};
+    };`);
+  assert.equal(run(`sdkAppMedia('100').url`), 'https://media.example/tok-1.mp4');
+  assert.equal(run(`sdkAppMedia('200').url`), 'https://media.example/tok-2.mp4');
+  assert.equal(run('tokenBoots'), 2);
+  assert.equal(run('publicCalls'), 0);
+  assert.ok(logs.includes('hongguo.sdk.session.refresh'));
+});
+
+test('transient native failure falls back to public profile, preserves sdkUnavailable, and explicit refusals stop immediately', () => {
   const { run } = load();
-  run(`globalThis.nativeCalls = 0;
-    sdkPublicAppMedia = () => {throw new Error('transient-empty');};
-    sdkNativeAppMedia = () => {nativeCalls++;return {url:'https://media.example/video.mp4'};};`);
+  run(`globalThis.publicCalls = 0;
+    sdkNativeAppMedia = () => {throw new Error('transient-sdk');};
+    sdkPublicAppMedia = () => {publicCalls++;return {url:'https://media.example/video.mp4'};};`);
   assert.equal(run(`sdkAppMedia('100').url`), 'https://media.example/video.mp4');
   for (const flag of ['directMessage', 'sdkRouteNoRetry', 'backoff', 'loginRequired']) {
-    run(`sdkPublicAppMedia = () => {throw failure('stop', {${flag}:true});};`);
+    run(`sdkNativeAppMedia = () => {throw failure('stop', {${flag}:true});};`);
     assert.throws(() => run(`sdkAppMedia('100')`), /stop/);
   }
-  assert.equal(run('nativeCalls'), 1);
+  assert.equal(run('publicCalls'), 1);
+
+  run(`sdkNativeAppMedia = () => {throw failure('no-binary', {sdkUnavailable:true});};
+    sdkPublicAppMedia = () => {throw failure('empty-public', {sdkSessionExpired:true});};`);
+  assert.throws(() => run(`sdkAppMedia('100')`), error => {
+    assert.equal(error.sdkUnavailable, true);
+    assert.equal(error.sdkSessionExpired, false);
+    return true;
+  });
 });
 
 test('public endpoint preferences cannot overwrite native SDK endpoint preferences', () => {
@@ -160,7 +196,7 @@ test('both profiles returning empty responses rotate the primary device, sync sd
     sdkRequest = () => ({status:200,token:'tok'});`);
   assert.equal(run(`sdkAppMedia('100').url`), 'https://media.example/recovered.mp4');
   assert.equal(run('registerCalls'), 1);
-  assert.deepEqual(Array.from(run('seenDevices')), ['111:public', '111:sdk', '333:public']);
+  assert.deepEqual(Array.from(run('seenDevices')), ['111:sdk', '111:public', '333:sdk']);
   assert.equal(run('seenCdids[0]'), 'old-cdid');
   assert.equal(run('seenCdids[2]'), 'registered-cdid');
   assert.equal(run('readState().deviceId'), '333');
@@ -204,16 +240,16 @@ test('concurrent failure on an already rotated device reuses the fresh device wi
       return {deviceId:'999',installId:'888'};
     };
     let attempt = 0;
-    sdkPublicAppMedia = () => {
+    sdkNativeAppMedia = () => {
       attempt++;
       if (attempt === 1) {
         // Simulate another concurrent request finishing device rotation while this attempt failed on 111.
         writeState({version:1,deviceId:'333',installId:'444',registered:true,sdkCdid:'fresh-cdid'});
-        throw failure('empty-public', {sdkSessionExpired:true});
+        throw failure('empty-sdk', {sdkSessionExpired:true});
       }
       return {url:'https://media.example/' + readState().deviceId + '.mp4'};
     };
-    sdkNativeAppMedia = () => {throw failure('empty-sdk', {sdkSessionExpired:true});};`);
+    sdkPublicAppMedia = () => {throw failure('empty-public', {sdkSessionExpired:true});};`);
   assert.equal(run(`sdkAppMedia('100').url`), 'https://media.example/333.mp4');
   assert.equal(run('registerCalls'), 0);
 });

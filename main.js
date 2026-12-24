@@ -4758,7 +4758,7 @@ function sdkContext(session, profile, now, sdk) {
       counters: playbackV5Proto([[1, session.sequence], [2, 694367], [3, 694367], [5, 694367]]) };
   }
   const flags = new Uint8Array(8);
-  flags.set(playbackV5Le32(sdk ? 2 : 0x504));
+  if (sdk) flags.set(playbackV5Le32(2));
   const device = playbackV5Proto([
     [1, 1], [2, 2], [3, "8662"], [4, profile.device_id], [5, session.nonce], [6, "!noperm!"],
     [12, "Asia/Shanghai,8"], [13, "zh_CN"], [22, profile.os_version], [25, session.started],
@@ -5043,20 +5043,21 @@ function sdkPublicAppMedia(videoId) {
 }
 
 function sdkTryAppMedia(videoId) {
-  let publicError;
-  try {
-    return sdkPublicAppMedia(videoId);
-  } catch (error) {
-    if (error.directMessage || error.backoff || error.loginRequired || error.sdkRouteNoRetry) throw error;
-    publicError = error;
-    host.log("hongguo.sdk.profile.fallback");
-  }
+  let nativeError;
   try {
     return sdkNativeAppMedia(videoId);
   } catch (error) {
     if (error.directMessage || error.backoff || error.loginRequired || error.sdkRouteNoRetry) throw error;
-    error.message = "兼容签名：" + message(publicError) + "；SDK 会话：" + message(error);
-    error.sdkSessionExpired = Boolean(publicError.sdkSessionExpired && (error.sdkSessionExpired || error.sdkSessionRejected));
+    nativeError = error;
+    host.log("hongguo.sdk.profile.fallback");
+  }
+  try {
+    return sdkPublicAppMedia(videoId);
+  } catch (error) {
+    if (error.directMessage || error.backoff || error.loginRequired || error.sdkRouteNoRetry) throw error;
+    error.message = "SDK 会话：" + message(nativeError) + "；兼容签名：" + message(error);
+    error.sdkSessionExpired = Boolean((nativeError.sdkSessionExpired || nativeError.sdkSessionRejected) && error.sdkSessionExpired);
+    error.sdkUnavailable = Boolean(nativeError.sdkUnavailable);
     throw error;
   }
 }
@@ -5100,32 +5101,36 @@ function sdkNativeAppMedia(videoId) {
     const profile = sdkPlaybackProfile(state);
     const deviceId = profile.device_id;
     const cacheKey = "sdk-session:" + deviceId;
-    let session = cacheRead(cacheKey);
-    if (session === null) {
-      for (let bootstrap = 0; bootstrap < 2; bootstrap++) {
-        session = { started: Date.now(), sequence: 0, nonce: host.base64Encode(host.randomBytes(18)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""), token: "" };
-        try {
-          for (let attempt = 0; attempt < 2; attempt++) {
-            const result = sdkRequest(session, profile, true, null);
-            session.token = result.token;
-            host.log("hongguo.sdk.session " + JSON.stringify({ status: result.status }));
-            if (result.status === 200) break;
-            if (attempt === 1) throw new Error("红果 SDK 会话尚未就绪，请稍后重试");
+    for (let round = 0; round < 2; round++) {
+      let session = cacheRead(cacheKey);
+      const reused = session !== null;
+      if (session === null) {
+        for (let bootstrap = 0; bootstrap < 2; bootstrap++) {
+          session = { started: Date.now(), sequence: 0, nonce: host.base64Encode(host.randomBytes(18)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""), token: "" };
+          try {
+            for (let attempt = 0; attempt < 2; attempt++) {
+              const result = sdkRequest(session, profile, true, null);
+              session.token = result.token;
+              host.log("hongguo.sdk.session " + JSON.stringify({ status: result.status }));
+              if (result.status === 200) break;
+              if (attempt === 1) throw new Error("红果 SDK 会话尚未就绪，请稍后重试");
+            }
+            break;
+          } catch (error) {
+            if (!error.sdkSessionRejected || bootstrap === 1) throw error;
+            host.log("hongguo.sdk.session.retry");
           }
-          break;
-        } catch (error) {
-          if (!error.sdkSessionRejected || bootstrap === 1) throw error;
-          host.log("hongguo.sdk.session.retry");
         }
       }
-    }
-    try {
-      const media = sdkPlaybackMedia(session, profile, videoId);
-      cacheWrite(cacheKey, session, sdkSessionTTL);
-      return media;
-    } catch (error) {
-      if (error.sdkSessionExpired) host.cacheSet(cacheKey, null, 0);
-      throw error;
+      try {
+        const media = sdkPlaybackMedia(session, profile, videoId);
+        cacheWrite(cacheKey, session, sdkSessionTTL);
+        return media;
+      } catch (error) {
+        if (error.sdkSessionExpired) host.cacheSet(cacheKey, null, 0);
+        if (!reused || !error.sdkSessionExpired || round === 1) throw error;
+        host.log("hongguo.sdk.session.refresh");
+      }
     }
   });
 }
