@@ -46,12 +46,16 @@ const tagPageSize = 12;
 const cellPageSize = 6;
 const audioSearchSize = 10;
 const doubleColumnShowType = "506";
+const searchAllTab = "11";
 const searchSeriesTab = "29";
 const audioSearchTab = "2";
 const tagPanelCategory = "5000";
+const ugcVideoContentType = 1001;
+const ugcAlbumContentType = 1003;
 
 const paths = {
   videoDetail: "/novel/player/video_detail/v1/",
+  albumDetail: "/novel/player/album_detail/v1/",
   videoModel: "/novel/player/multi_video_model/player/v1",
   videoModelLegacy: "/novel/player/multi_video_model/v1/",
   videoTab: "/reading/bookapi/video_tab/multi_video_model/v1/",
@@ -1843,7 +1847,10 @@ function dramaFromRow(value, category) {
     return null;
   }
   const row = isEmptyRecord(value.video_data) ? value : value.video_data;
+  const isUgcAlbum = parseInteger(mapString(row, "content_type")) === ugcAlbumContentType && isRecord(row.album_info);
+  const ugcAlbum = isUgcAlbum ? row.album_info : null;
   const sourceId = firstNonEmpty(
+    ugcAlbum ? mapString(ugcAlbum, "album_id_str", "album_id") : "",
     mapString(row, "series_id_str", "series_id"),
     mapString(value, "series_id_str", "series_id"),
     mapString(row, "keyword"),
@@ -1852,13 +1859,34 @@ function dramaFromRow(value, category) {
   if (!numericId(sourceId)) {
     return null;
   }
-  const title = firstNonEmpty(mapString(row, "series_title", "series_name", "title"), mapString(value, "series_name", "name"), sourceId);
-  const cover = firstNonEmpty(mapString(row, "series_cover", "cover"), mapString(value, "series_cover"));
-  const intro = firstNonEmpty(mapString(row, "series_intro", "video_desc"), mapString(value, "series_intro"));
-  const count = firstNonEmpty(mapString(row, "episode_cnt"), mapString(value, "episode_cnt"));
-  let remark = firstNonEmpty(mapString(row, "episode_right_text"), mapString(value, "episode_right_text"));
+  const title = firstNonEmpty(
+    ugcAlbum ? mapString(ugcAlbum, "title") : "",
+    mapString(row, "series_title", "series_name", "title"),
+    mapString(value, "series_name", "name"),
+    sourceId,
+  );
+  const cover = firstNonEmpty(
+    ugcAlbum ? mapString(ugcAlbum, "cover") : "",
+    mapString(row, "series_cover", "cover"),
+    mapString(value, "series_cover"),
+  );
+  const intro = firstNonEmpty(
+    ugcAlbum ? mapString(ugcAlbum, "intro") : "",
+    mapString(row, "series_intro", "video_desc"),
+    mapString(value, "series_intro"),
+  );
+  const count = firstNonEmpty(
+    ugcAlbum ? mapString(ugcAlbum, "episode_cnt") : "",
+    mapString(row, "episode_cnt"),
+    mapString(value, "episode_cnt"),
+  );
+  let remark = firstNonEmpty(
+    ugcAlbum ? firstNonEmpty(...anyList(ugcAlbum.sub_title_list).map((item) => typeof item === "string" ? item.trim() : "")) : "",
+    mapString(row, "episode_right_text"),
+    mapString(value, "episode_right_text"),
+  );
   let releaseStatus = releaseStatusFromRemark(remark);
-  const status = mapString(row, "series_status");
+  const status = firstNonEmpty(ugcAlbum ? mapString(ugcAlbum, "series_status") : "", mapString(row, "series_status"));
   if (status === "1") {
     releaseStatus = "finished";
   } else if (status === "0") {
@@ -1868,6 +1896,9 @@ function dramaFromRow(value, category) {
     remark = "共" + count + "集";
   }
   const tags = mapStringList(row, "tags");
+  if (isUgcAlbum && !tags.includes("合集")) {
+    tags.push("合集");
+  }
   for (const item of anyList(row.category_list)) {
     const name = mapString(item, "name");
     if (name !== "" && !tags.includes(name)) {
@@ -1890,12 +1921,18 @@ function dramaFromRow(value, category) {
   }
   const drama = {
     id: host.dramaId(sourceId), source: host.source, sourceId, title, name: title, desc: intro, intro,
-    cover, coverUrl: cover, categoryName: firstNonEmpty(genre, category), channelName: "红果", remark,
+    cover, coverUrl: cover, categoryName: firstNonEmpty(genre, isUgcAlbum ? "合集" : category), channelName: "红果", remark,
     totalEpisode: count, episodeCount: count, tags, releaseStatus, score: mapString(row, "score"),
-    views: mapString(row, "series_play_cnt", "play_cnt"), heat: heat(row), onlineDate: onlineDate(row, Date.now()),
+    views: mapString(row, "series_play_cnt", "play_cnt"),
+    heat: firstNonEmpty(ugcAlbum ? mapString(ugcAlbum, "hot_score_text") : "", heat(row)),
+    onlineDate: onlineDate(row, Date.now()),
   };
-  const album = isRecord(row.album_info) ? row.album_info : value.album_info;
-  if (isRecord(album)) rememberCoverSeasons(sourceId, album);
+  if (isUgcAlbum) {
+    cacheWrite("cover-seasons:" + sourceId, { ugcAlbum: true }, coverSeasonCacheMs);
+  } else {
+    const album = isRecord(row.album_info) ? row.album_info : value.album_info;
+    if (isRecord(album)) rememberCoverSeasons(sourceId, album);
+  }
   return coverSeasonBadge(drama);
 }
 
@@ -2256,11 +2293,78 @@ function tagPage(category, page) {
   return { items: dramas, hasMore: more };
 }
 
-function chapterOf(seriesId, videoId, index) {
+function parseCencVideoUrl(url) {
+  if (typeof url !== "string" || !url.startsWith(cencScheme)) {
+    return null;
+  }
+  const raw = url.slice(cencScheme.length);
+  const queryAt = raw.indexOf("?");
+  const videoId = queryAt >= 0 ? raw.slice(0, queryAt) : raw;
+  if (!numericId(videoId)) {
+    return null;
+  }
+  let contentType = 1;
+  if (queryAt >= 0) {
+    const typeText = queryValue(raw.slice(queryAt + 1), "content_type");
+    if (typeText !== "") {
+      const parsed = parseInteger(typeText);
+      if (parsed === ugcVideoContentType) {
+        contentType = ugcVideoContentType;
+      } else if (parsed !== 1) {
+        return null;
+      }
+    }
+  }
+  return { videoId, contentType };
+}
+
+function chapterOf(seriesId, videoId, index, contentType) {
+  const suffix = contentType === ugcVideoContentType ? "?content_type=" + ugcVideoContentType : "";
   return {
     id: host.chapterId(seriesId, videoId), source: host.source, title: "第" + index + "集",
-    videoUrl: cencScheme + videoId, currentEpisode: index,
+    videoUrl: cencScheme + videoId + suffix, currentEpisode: index,
   };
+}
+
+function parseAlbumDetail(result, albumId) {
+  const albumData = nested(result, "data", "album_data");
+  if (mapString(albumData, "album_id_str", "album_id") !== albumId) {
+    throw new Error("红果 App 未返回所请求的合集");
+  }
+  const drama = dramaFromRow({ series_id: albumId, content_type: ugcAlbumContentType, album_info: albumData }, "合集");
+  const seenVideos = new Set();
+  const seenEpisodes = new Set();
+  let chapters = [];
+  const entries = anyList(albumData.video_detail_list);
+  entries.forEach((item, position) => {
+    if (!isRecord(item)) return;
+    const videoId = mapString(item, "series_id_str", "series_id");
+    if (!numericId(videoId) || seenVideos.has(videoId)) {
+      return;
+    }
+    const firstVideo = anyList(item.video_list)[0];
+    let index = parseInteger(mapString(isRecord(firstVideo) ? firstVideo : null, "vid_index"));
+    if (Number.isNaN(index) || index < 1 || seenEpisodes.has(index)) {
+      index = position + 1;
+    }
+    while (seenEpisodes.has(index)) {
+      index++;
+    }
+    seenVideos.add(videoId);
+    seenEpisodes.add(index);
+    const episodeType = parseInteger(mapString(item, "content_type")) === ugcVideoContentType
+      ? ugcVideoContentType : ugcVideoContentType;
+    const chapter = chapterOf(albumId, videoId, index, episodeType);
+    if (isRecord(firstVideo) && typeof firstVideo.vertical === "boolean") {
+      chapter.vertical = firstVideo.vertical;
+    }
+    chapters.push(chapter);
+  });
+  chapters = stableSort(chapters, (left, right) => left.currentEpisode < right.currentEpisode);
+  if (chapters.length === 0) {
+    throw new Error("红果 App 合集未返回有效分集");
+  }
+  return { drama, chapters };
 }
 
 function parseAppDetail(result, seriesId) {
@@ -2315,7 +2419,14 @@ function appDetail(seriesId) {
     return cached;
   }
   const result = appRequest("POST", paths.videoDetail, null, { series_id: seriesId });
-  const entry = parseAppDetail(result, seriesId);
+  const detail = nested(result, "data", "video_data");
+  let entry;
+  if (parseInteger(mapString(detail, "content_type")) === ugcAlbumContentType && anyList(detail.video_list).length === 0) {
+    const albumResult = appRequest("GET", paths.albumDetail, { album_id: seriesId }, null);
+    entry = parseAlbumDetail(albumResult, seriesId);
+  } else {
+    entry = parseAppDetail(result, seriesId);
+  }
   cacheWrite("detail:" + seriesId, entry, 5 * minuteMs);
   return entry;
 }
@@ -2392,20 +2503,25 @@ function resolveVideoMedia(task) {
   if (source !== host.source || seriesId === "") {
     throw new Error("红果章节缺少剧 ID，请刷新剧库后重新加入队列");
   }
-  const videoId = task.chapter.videoUrl.slice(cencScheme.length);
-  if (!numericId(videoId) || !numericId(seriesId)) {
+  const parsedVideo = parseCencVideoUrl(task.chapter.videoUrl);
+  if (parsedVideo === null || !numericId(seriesId)) {
     throw new Error("红果章节 ID 无效，请重新获取章节");
   }
-  host.log("hongguo.playback.start " + JSON.stringify({ seriesId, videoId }));
+  const { videoId, contentType } = parsedVideo;
+  host.log("hongguo.playback.start " + JSON.stringify(contentType === ugcVideoContentType
+    ? { seriesId, videoId, contentType } : { seriesId, videoId }));
   let nativeError;
   try {
-    return prepareVideoMedia(sdkAppMedia(videoId));
+    return prepareVideoMedia(sdkAppMedia(videoId, contentType));
   } catch (error) {
     nativeError = error;
   }
   if (nativeError.directMessage) throw nativeError;
   if (!nativeError.sdkUnavailable) {
     throw new Error("红果 SDK 取流失败：" + message(nativeError));
+  }
+  if (contentType === ugcVideoContentType) {
+    throw new Error("红果合集播放需要 SDK 取流支持：" + message(nativeError));
   }
   try {
     return appMedia(videoId);
@@ -3040,6 +3156,35 @@ function completeSearchSeasons(keyword, entry, deadline) {
   return groups.some((group) => group.known.size < group.maximum);
 }
 
+function fetchSearchAlbums(keyword, deadline) {
+  const query = { query: keyword, offset: "0", count: String(searchPageSize), tab_type: searchAllTab };
+  const result = appRequest("GET", paths.searchTab, query, null, { deadline });
+  let tab = null;
+  for (const item of anyList(result.search_tabs)) {
+    if (mapString(item, "tab_type") === searchAllTab) {
+      tab = item;
+    }
+  }
+  if (tab === null) {
+    return [];
+  }
+  const items = [];
+  const seen = new Set();
+  for (const cell of anyList(tab.data)) {
+    for (const video of anyList(isRecord(cell) ? cell.video_data : null)) {
+      if (parseInteger(mapString(video, "content_type")) === ugcVideoContentType) {
+        continue;
+      }
+      const drama = dramaFromRow({ video_data: video }, "短剧");
+      if (drama !== null && !seen.has(drama.id)) {
+        seen.add(drama.id);
+        items.push(drama);
+      }
+    }
+  }
+  return items;
+}
+
 function fetchVideoSearch(keyword) {
   const deadline = Date.now() + searchTimeoutMs;
   let names = [];
@@ -3062,10 +3207,21 @@ function fetchVideoSearch(keyword) {
   } catch (error) {
     pageError = error;
   }
-  if ((pageError !== null && namesError !== null) || (page.items.length + names.length === 0 && (pageError !== null || namesError !== null))) {
+  let albums = [];
+  if (remainingMs(deadline) > 500) {
+    try {
+      albums = fetchSearchAlbums(keyword, Math.min(deadline, Date.now() + searchPageTimeoutMs));
+    } catch (error) {}
+  }
+  if ((pageError !== null && namesError !== null && albums.length === 0)
+      || (page.items.length + names.length + albums.length === 0 && (pageError !== null || namesError !== null))) {
     throw joinErrors(pageError, namesError);
   }
-  const entry = { items: mergeSearchDramas(mergeSearchDramas([], page.items), names), hasMore: page.hasMore, warning: "" };
+  const entry = {
+    items: mergeSearchDramas(mergeSearchDramas(mergeSearchDramas([], page.items), albums), names),
+    hasMore: page.hasMore,
+    warning: "",
+  };
   const seasonsLimited = completeSearchSeasons(keyword, entry, deadline) || remainingMs(deadline) <= 0;
   entry.items = stableSort(entry.items, (left, right) => {
     const leftTitle = displayTitle(left);
@@ -3227,15 +3383,17 @@ function coverSeasonBadge(drama) {
   const parsed = parseSeason(displayTitle(drama));
   const unit = parsed ? parsed.unit : "季";
   const number = parsed && parsed.number || info && info.number || 0;
-  const labels = number > 0 ? ["第" + number + unit] : [];
-  if (info && info.count > 0) {
+  const labels = info && info.ugcAlbum ? ["合集"] : number > 0 ? ["第" + number + unit] : [];
+  if (info && info.ugcAlbum) {
+    // UGC video albums carry episode counts rather than multi-season series counts.
+  } else if (info && info.count > 0) {
     labels.push((info.complete && number <= info.count ? "共" : "已收录") + info.count + unit);
   } else if (labels.length === 0) {
     labels.push(info && info.noAlbum ? "未分季" : "季数待确认");
   }
   const previous = typeof drama.badge === "string" ? drama.badge.split("\n") : [];
   while (previous.length > 0
-      && /^(?:第[0-9]+[季部]|共[0-9]+[季部]|已收录[0-9]+[季部]|未分季|季数待确认)(?:\s*·[^\n]*)?$/.test(previous[0].trim())) {
+      && /^(?:合集|第[0-9]+[季部]|共[0-9]+[季部]|已收录[0-9]+[季部]|未分季|季数待确认)(?:\s*·[^\n]*)?$/.test(previous[0].trim())) {
     previous.shift();
   }
   let original = previous.join("\n");
@@ -3616,11 +3774,11 @@ function feedRecommendations(query, tabType, bottomTab) {
 function danmakuIds(task) {
   const [source, seriesId] = splitDramaId(task.dramaId);
   const chapter = task.chapter || {};
-  if (source !== host.source || chapter.source !== host.source || typeof chapter.videoUrl !== "string" || !chapter.videoUrl.startsWith(cencScheme)) {
+  if (source !== host.source || chapter.source !== host.source) {
     return null;
   }
-  const videoId = chapter.videoUrl.slice(cencScheme.length);
-  return numericId(seriesId) && numericId(videoId) ? { series: seriesId, video: videoId } : null;
+  const parsed = parseCencVideoUrl(chapter.videoUrl);
+  return parsed !== null && numericId(seriesId) ? { series: seriesId, video: parsed.videoId } : null;
 }
 
 function danmaku(seriesId, videoId, start, duration) {
@@ -4901,16 +5059,21 @@ function sdkFallbackMedia(model, deadline, options) {
   throw lastError;
 }
 
-function sdkPlaybackPayload(videoId, route) {
+function sdkPlaybackPayload(videoId, route, contentType) {
+  const isUgc = contentType === ugcVideoContentType;
   const biz = route.id === "sinfonline-single"
     ? { need_all_video_definition: true, video_platform: route.platform }
     : { detail_page_version: 0, device_level: 3, disable_digg_stat: false, need_all_video_definition: true,
       need_mp4_align: false, use_os_player: false, use_server_dns: false, video_platform: route.platform };
-  return route.single ? { biz_param: biz, content_type: 1, video_id: videoId }
-    : { biz_param: biz, mixed_video_id_map: { "1004": [videoId] } };
+  if (route.single) {
+    return { biz_param: biz, content_type: isUgc ? ugcVideoContentType : 1, video_id: videoId };
+  }
+  const map = {};
+  map[isUgc ? String(ugcVideoContentType) : "1004"] = [videoId];
+  return { biz_param: biz, mixed_video_id_map: map };
 }
 
-function sdkExtractModel(result, videoId, single) {
+function sdkExtractModel(result, videoId, single, contentType) {
   const code = appBusinessCode(result);
   if (code !== "" && code !== "0") {
     throw appBusinessFailure(result, "playback", {
@@ -4920,7 +5083,9 @@ function sdkExtractModel(result, videoId, single) {
   const data = nested(result, "data");
   let entry = data;
   if (!single) {
-    const entries = isRecord(data["1004"]) ? data["1004"]
+    const mapKey = contentType === ugcVideoContentType ? String(ugcVideoContentType) : "1004";
+    const entries = isRecord(data[mapKey]) ? data[mapKey]
+      : isRecord(data["1004"]) ? data["1004"]
       : isRecord(data.video_model_data) ? data.video_model_data : data;
     entry = nested(entries, videoId);
   }
@@ -4932,12 +5097,14 @@ function sdkExtractModel(result, videoId, single) {
   return model;
 }
 
-function sdkRequest(session, profile, sdk, payload, route, deadline) {
+function sdkRequest(session, profile, sdk, payload, route, deadline, contentType) {
   route = route || sdkModelRoutes[0];
   const base = sdk ? sdkOrigin + sdkTokenPath : route.url;
   const timeout = sdk ? appRequestTimeoutMs : deadline ? Math.min(3500, remainingMs(deadline)) : appRequestTimeoutMs;
   if (timeout <= 0) throw new Error("红果播放接口请求超时");
-  const videoId = sdk ? "" : payload.video_id || anyList(nested(payload, "mixed_video_id_map")["1004"])[0] || "";
+  const mixedMap = sdk ? {} : nested(payload, "mixed_video_id_map");
+  const mapKey = contentType === ugcVideoContentType ? String(ugcVideoContentType) : "1004";
+  const videoId = sdk ? "" : payload.video_id || anyList(mixedMap[mapKey])[0] || anyList(mixedMap["1004"])[0] || "";
   const ticket = host.reserve({ url: base });
   const now = Date.now();
   const body = sdk ? sdkEncodePacket(sdkDevicePayload(profile, session.token), now) : host.utf8Encode(JSON.stringify(payload));
@@ -4972,7 +5139,7 @@ function sdkRequest(session, profile, sdk, payload, route, deadline) {
   if (sdk) return sdkDecodeToken(binary);
   if (response.body.length === 0) throw failure("红果 SDK 播放接口返回空响应，请重试以更新会话", { sdkSessionExpired: true });
   const result = parseJson(response.body);
-  const model = sdkExtractModel(result, videoId, route.single);
+  const model = sdkExtractModel(result, videoId, route.single, contentType);
   if (isRecord(model.dynamic_video) && (!model.video_list || Object.keys(model.video_list).length === 0)) {
     return sdkFallbackMedia(model, deadline);
   }
@@ -4986,8 +5153,9 @@ function sdkRequest(session, profile, sdk, payload, route, deadline) {
   }
 }
 
-function sdkPlaybackMedia(session, profile, videoId) {
-  const cacheKey = (session.publicProfile ? "sdk-public-route:" : "sdk-model-route:") + profile.device_id;
+function sdkPlaybackMedia(session, profile, videoId, contentType) {
+  const typeSuffix = contentType === ugcVideoContentType ? ":" + ugcVideoContentType : "";
+  const cacheKey = (session.publicProfile ? "sdk-public-route:" : "sdk-model-route:") + profile.device_id + typeSuffix;
   const preferredId = cacheRead(cacheKey);
   const preferred = sdkModelRoutes.find(route => route.id === preferredId);
   const routes = preferred ? [preferred].concat(sdkModelRoutes.filter(route => route !== preferred)) : sdkModelRoutes;
@@ -4997,7 +5165,7 @@ function sdkPlaybackMedia(session, profile, videoId) {
   for (const route of routes) {
     if (remainingMs(deadline) <= 0) break;
     try {
-      const media = sdkRequest(session, profile, false, sdkPlaybackPayload(videoId, route), route, deadline);
+      const media = sdkRequest(session, profile, false, sdkPlaybackPayload(videoId, route, contentType), route, deadline, contentType);
       cacheWrite(cacheKey, route.id, sdkModelRouteTTL);
       if (errors.length > 0 || !preferred) host.log("hongguo.sdk.route.ready " + JSON.stringify({ route: route.id, videoId }));
       return media;
@@ -5025,14 +5193,14 @@ function sdkPlaybackProfile(state) {
   });
 }
 
-function sdkPublicAppMedia(videoId) {
+function sdkPublicAppMedia(videoId, contentType) {
   ensureDevice(false, "");
   return host.exclusive(() => {
     const profile = sdkPlaybackProfile(readState());
     const cacheKey = "sdk-public-session:" + profile.device_id;
     const session = cacheRead(cacheKey) || { publicProfile: true, sequence: 0 };
     try {
-      const media = sdkPlaybackMedia(session, profile, videoId);
+      const media = sdkPlaybackMedia(session, profile, videoId, contentType);
       cacheWrite(cacheKey, session, sdkSessionTTL);
       return media;
     } catch (error) {
@@ -5042,17 +5210,17 @@ function sdkPublicAppMedia(videoId) {
   });
 }
 
-function sdkTryAppMedia(videoId) {
+function sdkTryAppMedia(videoId, contentType) {
   let nativeError;
   try {
-    return sdkNativeAppMedia(videoId);
+    return sdkNativeAppMedia(videoId, contentType);
   } catch (error) {
     if (error.directMessage || error.backoff || error.loginRequired || error.sdkRouteNoRetry) throw error;
     nativeError = error;
     host.log("hongguo.sdk.profile.fallback");
   }
   try {
-    return sdkPublicAppMedia(videoId);
+    return sdkPublicAppMedia(videoId, contentType);
   } catch (error) {
     if (error.directMessage || error.backoff || error.loginRequired || error.sdkRouteNoRetry) throw error;
     error.message = "SDK 会话：" + message(nativeError) + "；兼容签名：" + message(error);
@@ -5062,13 +5230,13 @@ function sdkTryAppMedia(videoId) {
   }
 }
 
-function sdkAppMedia(videoId) {
+function sdkAppMedia(videoId, contentType) {
   let rotations = 0;
   for (;;) {
     const beforeState = readState();
     const initialDeviceId = beforeState ? deviceOf(beforeState, false)[0] : "";
     try {
-      return sdkTryAppMedia(videoId);
+      return sdkTryAppMedia(videoId, contentType);
     } catch (error) {
       if (!error.sdkSessionExpired || error.directMessage || error.backoff || error.loginRequired || error.sdkRouteNoRetry) {
         throw error;
@@ -5094,7 +5262,7 @@ function sdkAppMedia(videoId) {
   }
 }
 
-function sdkNativeAppMedia(videoId) {
+function sdkNativeAppMedia(videoId, contentType) {
   ensureDevice(false, "");
   return host.exclusive(() => {
     const state = readState();
@@ -5123,7 +5291,7 @@ function sdkNativeAppMedia(videoId) {
         }
       }
       try {
-        const media = sdkPlaybackMedia(session, profile, videoId);
+        const media = sdkPlaybackMedia(session, profile, videoId, contentType);
         cacheWrite(cacheKey, session, sdkSessionTTL);
         return media;
       } catch (error) {
