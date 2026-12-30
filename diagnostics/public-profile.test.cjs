@@ -141,6 +141,43 @@ test('native SDK session is primary, refreshes an expired cached session once, a
   assert.ok(logs.includes('hongguo.sdk.session.refresh'));
 });
 
+test('two 202 responses use the latest session for playback and cache it only after a route succeeds', () => {
+  const { run, logs } = load();
+  run(`ensureDevice = () => {};
+    readState = () => ({deviceId:'123',installId:'456',sdkCdid:'synthetic-cdid'});
+    globalThis.boots = 0;
+    globalThis.calls = [];
+    sdkRequest = (session, profile, sdk, payload, route) => {
+      if (sdk) return {status:202, token:'pending-' + (++boots)};
+      calls.push([session.token, route.id, !!cacheRead('sdk-session:123')].join(':'));
+      if (route.single) throw failure('empty', {sdkSessionExpired:true});
+      return {url:'https://media.example/video.mp4'};
+    };`);
+  assert.equal(run(`sdkAppMedia('100').url`), 'https://media.example/video.mp4');
+  assert.equal(run(`sdkAppMedia('200').url`), 'https://media.example/video.mp4');
+  assert.equal(run('boots'), 2);
+  assert.deepEqual(Array.from(run('calls')), [
+    'pending-2:sinfonline-single:false', 'pending-2:sinfonline-multi:false', 'pending-2:sinfonline-multi:true',
+  ]);
+  assert.ok(!logs.some(text => text.includes('pending-2') || text.includes('profile.fallback')));
+});
+
+test('an unconfirmed 202 session is never cached or treated as a rejected device', () => {
+  const { run, entries, logs } = load();
+  run(`ensureDevice = () => {};
+    readState = () => ({deviceId:'123',installId:'456',sdkCdid:'synthetic-cdid'});
+    sdkRequest = () => ({status:202,token:'pending'});
+    sdkPlaybackMedia = () => { throw failure('empty', {sdkSessionExpired:true}); };`);
+  assert.throws(() => run(`sdkAppMedia('100')`), /empty/);
+  assert.equal(entries.has('sdk-session:123'), false);
+  assert.ok(!logs.includes('hongguo.sdk.device.rotate'));
+
+  run(`sdkPlaybackMedia = () => { throw failure('denied', {sdkRouteNoRetry:true}); };
+    sdkPublicAppMedia = () => { throw new Error('unexpected fallback'); };`);
+  assert.throws(() => run(`sdkAppMedia('200')`), /denied/);
+  assert.equal(entries.has('sdk-session:123'), false);
+});
+
 test('transient native failure falls back to public profile, preserves sdkUnavailable, and explicit refusals stop immediately', () => {
   const { run } = load();
   run(`globalThis.publicCalls = 0;

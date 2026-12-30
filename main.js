@@ -5272,6 +5272,7 @@ function sdkNativeAppMedia(videoId, contentType) {
     for (let round = 0; round < 2; round++) {
       let session = cacheRead(cacheKey);
       const reused = session !== null;
+      let pending = false;
       if (session === null) {
         for (let bootstrap = 0; bootstrap < 2; bootstrap++) {
           session = { started: Date.now(), sequence: 0, nonce: host.base64Encode(host.randomBytes(18)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""), token: "" };
@@ -5280,8 +5281,8 @@ function sdkNativeAppMedia(videoId, contentType) {
               const result = sdkRequest(session, profile, true, null);
               session.token = result.token;
               host.log("hongguo.sdk.session " + JSON.stringify({ status: result.status }));
-              if (result.status === 200) break;
-              if (attempt === 1) throw new Error("红果 SDK 会话尚未就绪，请稍后重试");
+              pending = result.status === 202;
+              if (!pending) break;
             }
             break;
           } catch (error) {
@@ -5290,11 +5291,13 @@ function sdkNativeAppMedia(videoId, contentType) {
           }
         }
       }
+      // 连续 202 也可能拿到可用会话。由播放接口确认，成功后才缓存。
       try {
         const media = sdkPlaybackMedia(session, profile, videoId, contentType);
         cacheWrite(cacheKey, session, sdkSessionTTL);
         return media;
       } catch (error) {
+        if (pending && error.sdkSessionExpired) error.sdkSessionExpired = false;
         if (error.sdkSessionExpired) host.cacheSet(cacheKey, null, 0);
         if (!reused || !error.sdkSessionExpired || round === 1) throw error;
         host.log("hongguo.sdk.session.refresh");
